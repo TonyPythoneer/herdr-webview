@@ -1436,7 +1436,9 @@ All of it is in `herdr.d.ts`. In short:
   controls, like a title bar's buttons), it stays where dropped, and the one
   pressed last is on top. Sized by content unless `width`/`height`; at `at`
   or centered. `key: "name"` remembers its spot (opening that key again
-  replaces it); `keep: true` with a key reopens it on the next start. A
+  replaces it); `keep: true` with a key reopens it on the next start;
+  `keep_popups: true` keeps popups open while the pointer is over it (a press
+  on the popup still reaches the popup). A
   layout switch closes windows; kept ones come back with their layout.
   A window can hold a layout, terminals too: a terminal keeps its presses
   (selecting text), so give it a mod block to drag by, a title bar:

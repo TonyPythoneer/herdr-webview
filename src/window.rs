@@ -412,6 +412,8 @@ struct Overlay {
     fit: bool,
     /// A click beside it doesn't close it (the first-run welcome).
     modal: bool,
+    /// `keep_popups: true`: while this overlay is under the pointer, presses don't close popups.
+    keep_popups: bool,
     /// `frame: "none"`: no border, corners, shadow or background; the mod draws its own.
     bare: bool,
     /// A window: where its top left is (None: centered) and its name (`key`).
@@ -4314,6 +4316,7 @@ impl AppWindow {
             top,
             fit,
             modal: spec.get("modal").and_then(Value::as_bool).unwrap_or(false),
+            keep_popups: kind == OverlayKind::Window && spec.get("keep_popups").and_then(Value::as_bool).unwrap_or(false),
             bare: spec.get("frame").and_then(Value::as_str) == Some("none"),
             place,
             key: key.clone(),
@@ -5417,6 +5420,7 @@ impl AppWindow {
                 })
                 .when(!fit_toast, |d| d.flex())
                 .occlude()
+                .when(o.keep_popups, |d| d.block_outside_press())
                 // The dialog may sit between a card and the stack's scroll area.
                 .when(o.kind == OverlayKind::Toast, |d| d.on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
                     let delta = event.delta.pixel_delta(window.line_height());
@@ -5457,10 +5461,11 @@ impl AppWindow {
                         div()
                             .absolute()
                             .inset_0()
-                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, w, cx| this.close_overlay(&id, w, cx)))
-                            .on_mouse_down(MouseButton::Right, cx.listener({
-                                let id = o.id.clone();
-                                move |this, _, w, cx| this.close_overlay(&id, w, cx)
+                            .outside_press_scope()
+                            .on_any_mouse_down(cx.listener(move |this, event: &MouseDownEvent, w, cx| {
+                                if matches!(event.button, MouseButton::Left | MouseButton::Right) && !w.blocks_outside_press() {
+                                    this.close_overlay(&id, w, cx);
+                                }
                             }))
                             .child(position_popup(at, body))
                             .into_any_element(),
@@ -7007,6 +7012,83 @@ mod tests {
         let (view, cx) = cx.add_window_view(|window, cx| super::AppWindow::with_file_events(crate::hc::offline(), requests, Some(crate::files::FileEvents::for_test(home.clone())), window, cx));
         assert_eq!(view.update(cx, |this, _| this.layout_name.clone()), "test");
         (view, cx)
+    }
+
+    #[test]
+    fn keep_popups_blocks_only_popup_outside_presses_in_own_process() {
+        in_own_process("keep_popups_blocks_only_popup_outside_presses");
+    }
+
+    #[gpui::test]
+    fn keep_popups_blocks_only_popup_outside_presses(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("keep_popups_blocks_only_popup_outside_presses") { return; }
+        let fixture = r#"import { View, div } from "gpui-kit";
+import { closeOverlay, props, setShared } from "herdr";
+export default class Fixture extends View {
+  render() {
+    if (props().role === "window") {
+      return div().size_full()
+        .on_mouse_down("left", () => setShared("probe.pressed", "window"))
+        .on_mouse_down("right", () => setShared("probe.pressed", "window"));
+    }
+    const popup = div().size_full().w(100).h(60)
+      .on_mouse_down("left", () => setShared("probe.pressed", "popup"));
+    if (props().observeOutside) {
+      popup.on_mouse_down_out(() => {
+        setShared("probe.outside", true);
+        closeOverlay(props().overlay);
+      });
+    }
+    return popup;
+  }
+}
+"#;
+        let (view, cx) = open_window(cx, "fixture", fixture, json!({"id":"root","type":"row","children":[]}));
+        let near = gpui::point(gpui::px(220.0), gpui::px(130.0));
+        let far = gpui::point(gpui::px(500.0), gpui::px(350.0));
+        let left = gpui::MouseButton::Left;
+        let right = gpui::MouseButton::Right;
+        for (name, kind, keeps, button, observe, at, target, stayed, outside, pressed) in [
+            ("popup under an inspector keeps open with an outside callback", "popup", true, left, true, (10, 10), near, true, false, Some("window")),
+            ("popup under an inspector keeps open on a right press", "popup", true, right, false, (10, 10), near, true, false, Some("window")),
+            ("overlapping popup body takes the click", "popup", true, left, true, (205, 115), near, true, false, Some("popup")),
+            ("ordinary left press outside closes", "popup", true, left, true, (10, 10), far, false, true, None),
+            ("ordinary right press outside closes", "popup", true, right, false, (10, 10), far, false, false, None),
+            ("without keep_popups the inspector does not protect", "popup", false, left, true, (10, 10), near, false, true, Some("window")),
+            ("a dialog under an inspector keeps its scrim: the press stays with the dialog and its outside callback fires", "dialog", true, left, true, (10, 10), near, false, true, None),
+            ("without keep_popups a dialog behaves the same way", "dialog", false, left, true, (10, 10), near, false, true, None),
+        ] {
+            view.update_in(cx, |this, window, cx| {
+                this.close_overlay("inspector", window, cx);
+                this.close_overlay("popup", window, cx);
+                this.open_overlay("inspector".into(), json!({
+                    "mod": "fixture", "kind": "window", "keep_popups": keeps, "width": 180, "height": 120,
+                    "at": {"x": 180, "y": 100}, "props": {"role": "window"}
+                }), window, cx);
+                this.open_overlay("popup".into(), json!({
+                    "mod": "fixture", "kind": kind, "width": 100, "height": 80,
+                    "at": {"x": at.0, "y": at.1}, "props": {"observeOutside": observe}
+                }), window, cx);
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+            });
+            crate::mods::set_shared("probe.pressed".into(), serde_json::Value::Null);
+            crate::mods::set_shared("probe.outside".into(), json!(false));
+            cx.simulate_mouse_down(target, button, Default::default());
+            cx.simulate_mouse_up(target, button, Default::default());
+            cx.run_until_parked();
+            assert_eq!(
+                view.update(cx, |this, _| this.overlays.iter().any(|overlay| overlay.id == "popup")),
+                stayed,
+                "{name}"
+            );
+            assert_eq!(crate::mods::shared("probe.outside"), Some(json!(outside)), "{name}");
+            assert_eq!(crate::mods::shared("probe.pressed"), Some(json!(pressed)), "{name}");
+        }
     }
 
     #[test]

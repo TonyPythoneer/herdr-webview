@@ -266,9 +266,11 @@ impl Interactivity {
     ) {
         self.mouse_down_listeners
             .push(Box::new(move |event, phase, hitbox, window, cx| {
+                // HERDR: popup content yields outside presses to a hovered inspector window.
                 if phase == DispatchPhase::Capture
                     && !window.has_active_prompt()
                     && !hitbox.contains(&window.mouse_position())
+                    && !(window.is_popup_outside_press(hitbox) && window.blocks_outside_press())
                 {
                     (listener)(event, window, cx)
                 }
@@ -1299,6 +1301,20 @@ pub trait InteractiveElement: Sized {
         self
     }
 
+    // HERDR: this subtree is an inspector window that popups stay open under.
+    #[allow(missing_docs)]
+    fn block_outside_press(mut self) -> Self {
+        self.interactivity().outside_press.blocker = true;
+        self
+    }
+
+    // HERDR: this subtree is popup content whose outside presses yield to an inspector window.
+    #[allow(missing_docs)]
+    fn outside_press_scope(mut self) -> Self {
+        self.interactivity().outside_press.popup = true;
+        self
+    }
+
     /// Set the bounds of this element as a window control area for the platform window.
     /// The fluent API equivalent to [`Interactivity::window_control_area`].
     fn window_control_area(mut self, area: WindowControlArea) -> Self {
@@ -2292,6 +2308,8 @@ pub struct Interactivity {
     pub(crate) tooltip_show_delay: Option<Duration>,
     pub(crate) window_control: Option<WindowControlArea>,
     pub(crate) hitbox_behavior: HitboxBehavior,
+    // HERDR: this element's outside-press roles, see `Window::with_outside_press`.
+    pub(crate) outside_press: crate::window::OutsidePress,
     pub(crate) tab_index: Option<isize>,
     pub(crate) tab_group: bool,
     pub(crate) tab_stop: bool,
@@ -2493,18 +2511,20 @@ impl Interactivity {
                     window.with_content_mask(
                         style.overflow_mask(bounds, window.rem_size()),
                         |window| {
-                            let hitbox = if self.should_insert_hitbox(&style, window, cx) {
-                                Some(window.insert_hitbox(bounds, self.hitbox_behavior))
-                            } else {
-                                None
-                            };
+                            window.with_outside_press(self.outside_press, |window| {
+                                let hitbox = if self.should_insert_hitbox(&style, window, cx) {
+                                    Some(window.insert_hitbox(bounds, self.hitbox_behavior))
+                                } else {
+                                    None
+                                };
 
-                            let scroll_offset =
-                                self.clamp_scroll_position(bounds, &style, window, cx);
-                            let result = window.with_element_opacity(style.opacity, |window| {
-                                f(&style, scroll_offset, hitbox, window, cx)
-                            });
-                            (result, element_state)
+                                let scroll_offset =
+                                    self.clamp_scroll_position(bounds, &style, window, cx);
+                                let result = window.with_element_opacity(style.opacity, |window| {
+                                    f(&style, scroll_offset, hitbox, window, cx)
+                                });
+                                (result, element_state)
+                            })
                         },
                     )
                 })

@@ -759,6 +759,17 @@ pub(crate) struct CursorStyleRequest {
 pub(crate) struct HitTest {
     pub(crate) ids: SmallVec<[HitboxId; 8]>,
     pub(crate) hover_hitbox_count: usize,
+    // HERDR: a hovered `block_outside_press` hitbox (an inspector window) is under the pointer.
+    pub(crate) blocks_outside_press: bool,
+}
+
+// HERDR: which outside-press listeners yield to a hovered blocker, per hitbox.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct OutsidePress {
+    /// The element is a blocker (an inspector window): hovering it blocks popup closes.
+    pub(crate) blocker: bool,
+    /// The element is inside popup content: its `on_mouse_down_out` yields to a blocker.
+    pub(crate) popup: bool,
 }
 
 /// A type of window control area that corresponds to the platform window.
@@ -1075,6 +1086,8 @@ pub(crate) struct Frame {
     pub(crate) next_inspector_instance_ids: FxHashMap<Rc<crate::InspectorElementPath>, usize>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) inspector_hitboxes: FxHashMap<HitboxId, crate::InspectorElementId>,
+    // HERDR: outside-press roles of the hitboxes in this frame, see `OutsidePress`.
+    pub(crate) outside_press: FxHashMap<HitboxId, OutsidePress>,
     pub(crate) tab_stops: TabStopMap,
 }
 
@@ -1136,6 +1149,7 @@ impl Frame {
 
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector_hitboxes: FxHashMap::default(),
+            outside_press: FxHashMap::default(),
             tab_stops: TabStopMap::default(),
         }
     }
@@ -1151,6 +1165,7 @@ impl Frame {
         self.tooltip_requests.clear();
         self.cursor_styles.clear();
         self.hitboxes.clear();
+        self.outside_press.clear();
         self.window_control_hitboxes.clear();
         self.deferred_draws.clear();
         self.tab_stops.clear();
@@ -1191,6 +1206,10 @@ impl Frame {
             let bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
             if bounds.contains(&position) {
                 hit_test.ids.push(hitbox.id);
+                // HERDR: see `OutsidePress`.
+                if self.outside_press.get(&hitbox.id).is_some_and(|role| role.blocker) {
+                    hit_test.blocks_outside_press = true;
+                }
                 if !set_hover_hitbox_count
                     && hitbox.behavior == HitboxBehavior::BlockMouseExceptScroll
                 {
@@ -1296,6 +1315,8 @@ pub struct Window {
     default_prevented: bool,
     mouse_position: Point<Pixels>,
     mouse_hit_test: HitTest,
+    // HERDR: outside-press roles of the element being prepainted.
+    outside_press_during_prepaint: OutsidePress,
     modifiers: Modifiers,
     capslock: Capslock,
     scale_factor: f32,
@@ -2494,6 +2515,7 @@ impl Window {
             default_prevented: true,
             mouse_position,
             mouse_hit_test: HitTest::default(),
+            outside_press_during_prepaint: OutsidePress::default(),
             modifiers,
             capslock,
             scale_factor,
@@ -6005,8 +6027,36 @@ impl Window {
             content_mask,
             behavior,
         };
+        if self.outside_press_during_prepaint != OutsidePress::default() {
+            self.next_frame.outside_press.insert(id, self.outside_press_during_prepaint);
+        }
         self.next_frame.hitboxes.push(hitbox.clone());
         hitbox
+    }
+
+    // HERDR: prepaint `scope`'s outside-press roles onto the hitboxes it inserts.
+    pub(crate) fn with_outside_press<R>(
+        &mut self,
+        scope: OutsidePress,
+        prepaint: impl FnOnce(&mut Window) -> R,
+    ) -> R {
+        let previous = self.outside_press_during_prepaint;
+        self.outside_press_during_prepaint = OutsidePress {
+            blocker: previous.blocker || scope.blocker,
+            popup: previous.popup || scope.popup,
+        };
+        let result = prepaint(self);
+        self.outside_press_during_prepaint = previous;
+        result
+    }
+
+    /// Whether a hovered inspector window is under the pointer, so popups must stay open.
+    pub fn blocks_outside_press(&self) -> bool {
+        self.mouse_hit_test.blocks_outside_press
+    }
+
+    pub(crate) fn is_popup_outside_press(&self, hitbox: &Hitbox) -> bool {
+        self.rendered_frame.outside_press.get(&hitbox.id).is_some_and(|role| role.popup)
     }
 
     /// Set a hitbox which will act as a control area of the platform window.
